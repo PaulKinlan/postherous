@@ -131,7 +131,11 @@ function sanitizeRedirectNext(raw: string | undefined): string {
   return raw;
 }
 
-function runInBackground(c: { executionCtx?: ExecutionContext }, promise: Promise<unknown>): void {
+type BackgroundContext = {
+  executionCtx?: { waitUntil: (promise: Promise<unknown>) => void };
+};
+
+function runInBackground(c: BackgroundContext, promise: Promise<unknown>): void {
   try {
     if (c.executionCtx && typeof c.executionCtx.waitUntil === "function") {
       c.executionCtx.waitUntil(promise);
@@ -144,7 +148,7 @@ function runInBackground(c: { executionCtx?: ExecutionContext }, promise: Promis
 }
 
 function syndicatePostInBackground(
-  c: { executionCtx?: ExecutionContext },
+  c: BackgroundContext,
   env: WorkerEnv,
   post: Awaited<ReturnType<typeof createPost>>,
   baseUrl: string,

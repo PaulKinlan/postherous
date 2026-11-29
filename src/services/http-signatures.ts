@@ -13,7 +13,7 @@ export function formatPemKey(pemKey: string, keyType: "PUBLIC KEY" | "PRIVATE KE
   return `-----BEGIN ${keyType}-----\n${lines.join("\n")}\n-----END ${keyType}-----`;
 }
 
-function pemToBytes(pem: string): Uint8Array {
+function pemToBytes(pem: string): Uint8Array<ArrayBuffer> {
   const cleaned = pem
     .replace(/-----BEGIN [^-]+-----/g, "")
     .replace(/-----END [^-]+-----/g, "")
