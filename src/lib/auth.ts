@@ -274,3 +274,33 @@ export async function getAuthenticatedSession(
 
   return null;
 }
+
+function getCsrfSecret(env: WorkerEnv): string | null {
+  return getSigningSecret(env) || env.CF_ACCESS_AUD || null;
+}
+
+/**
+ * Create a stateless HMAC-SHA256 CSRF token bound to the current admin session.
+ */
+export async function createCsrfToken(session: AdminSession, env: WorkerEnv): Promise<string> {
+  const secret = getCsrfSecret(env);
+  if (!secret) return "";
+  const key = await importHmacKey(secret);
+  const message = `csrf:${session.sub}:${session.role}:${session.iat}`;
+  const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(message));
+  return base64UrlEncode(new Uint8Array(sig));
+}
+
+/**
+ * Verify a CSRF token against the current admin session using constant-time comparison.
+ */
+export async function verifyCsrfToken(
+  token: string,
+  session: AdminSession,
+  env: WorkerEnv,
+): Promise<boolean> {
+  if (!token) return false;
+  const expected = await createCsrfToken(session, env);
+  if (!expected) return false;
+  return timingSafeStringEqual(token, expected);
+}

@@ -12,6 +12,8 @@ import type {
   DraftPost,
   EmailVerification,
   SyndicationLog,
+  Webmention,
+  WebmentionStatus,
   WebSubSubscription,
 } from "../types.ts";
 import { generateSecureHex } from "../lib/utils.ts";
@@ -231,6 +233,11 @@ export async function updatePost(
 export async function deletePost(db: D1Database, slug: string): Promise<boolean> {
   await db.prepare(`UPDATE blog_images_v1 SET post_slug = NULL WHERE post_slug = ?`).bind(slug).run();
   await db.prepare(`DELETE FROM activitypub_activities_v1 WHERE post_slug = ?`).bind(slug).run();
+  try {
+    await db.prepare(`DELETE FROM webmentions WHERE post_slug = ?`).bind(slug).run();
+  } catch {
+    // Non-fatal if migration 0002 has not been applied yet
+  }
   const res = await db.prepare(`DELETE FROM blog_posts_v1 WHERE slug = ?`).bind(slug).run();
   return (res.meta?.changes ?? 0) > 0;
 }
@@ -244,6 +251,11 @@ export async function deletePostsByAuthorEmail(db: D1Database, authorEmail: stri
   for (const row of results) {
     await db.prepare(`UPDATE blog_images_v1 SET post_slug = NULL WHERE post_slug = ?`).bind(row.slug).run();
     await db.prepare(`DELETE FROM activitypub_activities_v1 WHERE post_slug = ?`).bind(row.slug).run();
+    try {
+      await db.prepare(`DELETE FROM webmentions WHERE post_slug = ?`).bind(row.slug).run();
+    } catch {
+      // Non-fatal if migration 0002 has not been applied yet
+    }
   }
 
   const res = await db.prepare(`DELETE FROM blog_posts_v1 WHERE author_email = ?`).bind(authorEmail).run();
@@ -779,4 +791,111 @@ export async function getRecentSyndicationLogs(db: D1Database, limit = 50): Prom
   } catch {
     return [];
   }
+}
+
+// ===== WEBMENTIONS =====
+
+export async function upsertWebmention(
+  db: D1Database,
+  data: {
+    source_url: string;
+    target_url: string;
+    post_slug: string;
+    author_name?: string | null;
+    excerpt?: string | null;
+    verified_at: string;
+  },
+): Promise<Webmention> {
+  await db
+    .prepare(
+      `INSERT INTO webmentions (
+        source_url, target_url, post_slug, status, author_name, excerpt, verified_at
+      ) VALUES (?, ?, ?, 'pending', ?, ?, ?)
+      ON CONFLICT(source_url, target_url) DO UPDATE SET
+        post_slug = excluded.post_slug,
+        status = 'pending',
+        author_name = excluded.author_name,
+        excerpt = excluded.excerpt,
+        verified_at = excluded.verified_at`,
+    )
+    .bind(
+      data.source_url,
+      data.target_url,
+      data.post_slug,
+      data.author_name ?? null,
+      data.excerpt ?? null,
+      data.verified_at,
+    )
+    .run();
+
+  const row = await db
+    .prepare(`SELECT * FROM webmentions WHERE source_url = ? AND target_url = ?`)
+    .bind(data.source_url, data.target_url)
+    .first<Webmention>();
+
+  if (!row) throw new Error("Failed to upsert webmention");
+  return row;
+}
+
+export async function getApprovedWebmentionsByPostSlug(
+  db: D1Database,
+  postSlug: string,
+): Promise<Webmention[]> {
+  try {
+    const { results } = await db
+      .prepare(
+        `SELECT * FROM webmentions
+         WHERE post_slug = ? AND status = 'approved'
+         ORDER BY created_at ASC, id ASC
+         LIMIT 100`,
+      )
+      .bind(postSlug)
+      .all<Webmention>();
+    return results;
+  } catch {
+    return [];
+  }
+}
+
+export async function getAllWebmentions(db: D1Database, limit = 100): Promise<Webmention[]> {
+  try {
+    const { results } = await db
+      .prepare(
+        `SELECT * FROM webmentions
+         ORDER BY CASE status WHEN 'pending' THEN 0 WHEN 'approved' THEN 1 ELSE 2 END, created_at DESC, id DESC
+         LIMIT ?`,
+      )
+      .bind(limit)
+      .all<Webmention>();
+    return results;
+  } catch {
+    return [];
+  }
+}
+
+export async function getWebmentionById(db: D1Database, id: number): Promise<Webmention | null> {
+  return await db
+    .prepare(`SELECT * FROM webmentions WHERE id = ?`)
+    .bind(id)
+    .first<Webmention>();
+}
+
+export async function updateWebmentionStatus(
+  db: D1Database,
+  id: number,
+  status: WebmentionStatus,
+): Promise<boolean> {
+  const res = await db
+    .prepare(`UPDATE webmentions SET status = ? WHERE id = ?`)
+    .bind(status, id)
+    .run();
+  return (res.meta?.changes ?? 0) > 0;
+}
+
+export async function deleteWebmentionById(db: D1Database, id: number): Promise<boolean> {
+  const res = await db
+    .prepare(`DELETE FROM webmentions WHERE id = ?`)
+    .bind(id)
+    .run();
+  return (res.meta?.changes ?? 0) > 0;
 }

@@ -4,6 +4,7 @@ import type {
   ArchiveBucket,
   BlogConfig,
   BlogPost,
+  Webmention,
 } from "../types.ts";
 import { sanitizeHtml } from "../lib/html-sanitizer.ts";
 import {
@@ -130,16 +131,38 @@ export function renderBlogHomePage(opts: {
   });
 }
 
+function safeHttpHref(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return parsed.href;
+    }
+  } catch {
+    // ignore invalid URL
+  }
+  return null;
+}
+
+function getSourceHostLabel(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).hostname;
+  } catch {
+    return rawUrl;
+  }
+}
+
 export function renderPostPage(opts: {
   post: BlogPost;
   baseUrl: string;
   config: BlogConfig;
   activityCounts: { likes: number; shares: number; replies: number };
   replies: ActivityPubActivityRow[];
+  webmentions?: Webmention[];
   adjacent: { newer: Pick<BlogPost, "slug" | "title"> | null; older: Pick<BlogPost, "slug" | "title"> | null };
 }): string {
-  const { post, baseUrl, config, activityCounts, replies, adjacent } = opts;
+  const { post, baseUrl, config, activityCounts, replies, webmentions = [], adjacent } = opts;
   const canonicalUrl = `${baseUrl}/post/${encodeURIComponent(post.slug)}`;
+  const markdownUrl = `${canonicalUrl}.md`;
   const bodyContent = renderPostContentHtml(post);
   const reading = estimateReadingTime(post.content);
   const description = truncateHTML(bodyContent, 160);
@@ -172,6 +195,34 @@ export function renderPostPage(opts: {
       ? `<section style="margin-top:2.5rem" aria-labelledby="replies-heading">
           <h2 id="replies-heading" style="font-size:1.25rem;margin-bottom:1rem">Fediverse Replies (${replies.length})</h2>
           <ul class="post-list">${replyItemsHtml}</ul>
+        </section>`
+      : "";
+
+  const approvedWebmentions = webmentions.filter((wm) => wm.status === "approved");
+  const webmentionItemsHtml = approvedWebmentions
+    .map((wm) => {
+      const safeHref = safeHttpHref(wm.source_url);
+      const authorLabel = wm.author_name?.trim() || getSourceHostLabel(wm.source_url);
+      const dateStr = wm.verified_at || wm.created_at;
+      const sourceLinkHtml = safeHref
+        ? `<a href="${escapeHtml(safeHref)}" target="_blank" rel="noopener noreferrer ugc">${escapeHtml(authorLabel)}</a>`
+        : `<span>${escapeHtml(authorLabel)}</span>`;
+      return `<li class="card">
+        <div class="post-meta">
+          ${sourceLinkHtml}
+          <span class="field-hint">${escapeHtml(getSourceHostLabel(wm.source_url))}</span>
+          <time datetime="${escapeHtml(dateStr)}">${escapeHtml(formatDisplayDate(dateStr, true))}</time>
+        </div>
+        ${wm.excerpt ? `<p class="post-excerpt" style="margin-bottom:0">${escapeHtml(wm.excerpt)}</p>` : `<p class="post-excerpt" style="margin-bottom:0">Mentioned this post.</p>`}
+      </li>`;
+    })
+    .join("\n");
+
+  const webmentionsSection =
+    approvedWebmentions.length > 0
+      ? `<section style="margin-top:2.5rem" aria-labelledby="webmentions-heading">
+          <h2 id="webmentions-heading" style="font-size:1.25rem;margin-bottom:1rem">Webmentions (${approvedWebmentions.length})</h2>
+          <ul class="post-list">${webmentionItemsHtml}</ul>
         </section>`
       : "";
 
@@ -230,6 +281,7 @@ export function renderPostPage(opts: {
       </footer>
     </article>
     ${repliesSection}
+    ${webmentionsSection}
     ${adjacentNav}
   </div>`;
 
@@ -260,6 +312,7 @@ export function renderPostPage(opts: {
     config,
     ogType: "article",
     ogImage,
+    markdownUrl,
     bodyHtml,
     extraScripts: [shareScript],
   });

@@ -14,6 +14,7 @@ export interface PageShellOptions {
   isHome?: boolean;
   ogType?: "website" | "article";
   ogImage?: string;
+  markdownUrl?: string;
   bodyHtml: string;
   extraScripts?: string[];
 }
@@ -93,6 +94,7 @@ export function renderPageShell(opts: PageShellOptions): string {
     isHome = false,
     ogType = "website",
     ogImage,
+    markdownUrl,
     bodyHtml,
     extraScripts = [],
   } = opts;
@@ -135,6 +137,8 @@ export function renderPageShell(opts: PageShellOptions): string {
   <link rel="alternate" type="application/atom+xml" title="${escapeHtml(config.blog_title)} Atom Feed" href="${escapeHtml(`${baseUrl}/feed.xml`)}">
   <link rel="alternate" type="application/feed+json" title="${escapeHtml(config.blog_title)} JSON Feed" href="${escapeHtml(`${baseUrl}/feed.json`)}">
   <link rel="alternate" type="application/activity+json" href="${escapeHtml(`${baseUrl}/actor`)}">
+  ${markdownUrl ? `<link rel="alternate" type="text/markdown" href="${escapeHtml(markdownUrl)}">` : ""}
+  <link rel="webmention" href="${escapeHtml(`${baseUrl}/webmention`)}">
   <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>${encodeURIComponent(iconEmoji)}</text></svg>">
 
   <link rel="stylesheet" href="/styles.css">
