@@ -5,12 +5,13 @@ import type {
   BlogPost,
   DraftPost,
   SyndicationLog,
+  Webmention,
 } from "../types.ts";
 import type { AdminSession } from "../lib/auth.ts";
 import { escapeHtml, formatDisplayDate } from "../lib/utils.ts";
 import { renderPageShell } from "./layout.ts";
 
-export type AdminTab = "posts" | "editor" | "drafts" | "images" | "config" | "federation";
+export type AdminTab = "posts" | "editor" | "drafts" | "webmentions" | "images" | "config" | "federation";
 
 export function renderAdminLoginPage(opts: {
   nextUrl: string;
@@ -72,11 +73,13 @@ export function renderAdminStudioPage(opts: {
   activeTab: AdminTab;
   posts: BlogPost[];
   drafts: DraftPost[];
+  webmentions?: Webmention[];
   images: BlogImage[];
   followers: ActivityPubFollower[];
   syndicationLogs: SyndicationLog[];
   config: BlogConfig;
   baseUrl: string;
+  csrfToken?: string;
   initialEditPost?: BlogPost | null;
 }): string {
   const {
@@ -84,11 +87,13 @@ export function renderAdminStudioPage(opts: {
     activeTab,
     posts,
     drafts,
+    webmentions = [],
     images,
     followers,
     syndicationLogs,
     config,
     baseUrl,
+    csrfToken = "",
     initialEditPost,
   } = opts;
 
@@ -217,6 +222,66 @@ export function renderAdminStudioPage(opts: {
                             </td>
                           </tr>`,
                         )
+                        .join("\n")}
+                    </tbody>
+                  </table>
+                </div>`
+          }
+        </div>
+      </section>`
+    : "";
+
+  const pendingWebmentionsCount = webmentions.filter((w) => w.status === "pending").length;
+  const webmentionsPanel = isFullAdmin
+    ? `<section data-tab-panel="webmentions" ${resolvedTab !== "webmentions" ? "hidden" : ""}>
+        <div class="card">
+          <h2 style="margin-top:0">Webmentions Moderation (${webmentions.length})</h2>
+          ${
+            webmentions.length === 0
+              ? `<p class="post-excerpt">No webmentions received yet.</p>`
+              : `<div class="data-table-wrap">
+                  <table class="data-table">
+                    <caption class="visually-hidden">Webmentions queue</caption>
+                    <thead>
+                      <tr>
+                        <th scope="col">Post</th>
+                        <th scope="col">Source &amp; Author</th>
+                        <th scope="col">Excerpt</th>
+                        <th scope="col">Status</th>
+                        <th scope="col">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      ${webmentions
+                        .map((wm) => {
+                          let safeSource = "";
+                          try {
+                            const u = new URL(wm.source_url);
+                            if (u.protocol === "http:" || u.protocol === "https:") safeSource = u.href;
+                          } catch {}
+                          const statusBadgeClass =
+                            wm.status === "approved"
+                              ? "badge-success"
+                              : wm.status === "rejected"
+                                ? "badge-danger"
+                                : "badge-warn";
+                          return `<tr>
+                            <td><a href="/post/${encodeURIComponent(wm.post_slug)}"><code>${escapeHtml(wm.post_slug)}</code></a></td>
+                            <td style="overflow-wrap:anywhere">
+                              ${safeSource ? `<a href="${escapeHtml(safeSource)}" target="_blank" rel="noopener noreferrer">${escapeHtml(safeSource)}</a>` : escapeHtml(wm.source_url)}
+                              ${wm.author_name ? `<div class="field-hint">By ${escapeHtml(wm.author_name)}</div>` : ""}
+                            </td>
+                            <td style="overflow-wrap:anywhere">${escapeHtml(wm.excerpt || "—")}</td>
+                            <td><span class="badge ${statusBadgeClass}">${escapeHtml(wm.status)}</span></td>
+                            <td>
+                              <div class="inline-actions">
+                                ${wm.status !== "approved" ? `<button type="button" class="btn btn-primary btn-sm" data-approve-webmention="${wm.id}">Approve</button>` : ""}
+                                ${wm.status !== "rejected" ? `<button type="button" class="btn btn-sm" data-reject-webmention="${wm.id}">Reject</button>` : ""}
+                                <button type="button" class="btn btn-sm btn-danger" data-delete-webmention="${wm.id}">Delete</button>
+                              </div>
+                            </td>
+                          </tr>`;
+                        })
                         .join("\n")}
                     </tbody>
                   </table>
@@ -413,7 +478,7 @@ export function renderAdminStudioPage(opts: {
       </section>`
     : "";
 
-  const bodyHtml = `<div>
+  const bodyHtml = `<div id="admin-studio-root" data-csrf-token="${escapeHtml(csrfToken)}">
     <div style="display:flex;justify-content:space-between;align-items:center;gap:1rem;flex-wrap:wrap;margin-bottom:1.25rem">
       <div>
         <h1 style="font-family:var(--font-serif);margin:0">Postherous Studio</h1>
@@ -430,6 +495,7 @@ export function renderAdminStudioPage(opts: {
       ${isFullAdmin ? tabButton("posts", `Posts (${posts.length})`) : ""}
       ${isFullAdmin ? tabButton("editor", "Editor") : ""}
       ${isFullAdmin ? tabButton("drafts", `Drafts (${drafts.length})`) : ""}
+      ${isFullAdmin ? tabButton("webmentions", pendingWebmentionsCount > 0 ? `Webmentions (${pendingWebmentionsCount} pending)` : `Webmentions (${webmentions.length})`) : ""}
       ${tabButton("images", `R2 Images (${images.length})`)}
       ${isFullAdmin ? tabButton("config", "Config") : ""}
       ${isFullAdmin ? tabButton("federation", "Federation & Logs") : ""}
@@ -438,6 +504,7 @@ export function renderAdminStudioPage(opts: {
     ${postsPanel}
     ${editorPanel}
     ${draftsPanel}
+    ${webmentionsPanel}
     ${imagesPanel}
     ${configPanel}
     ${federationPanel}

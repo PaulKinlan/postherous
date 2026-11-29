@@ -35,6 +35,9 @@ export interface WorkerEnv {
   FROM_EMAIL?: string;
   CF_ACCESS_TEAM_DOMAIN?: string;
   CF_ACCESS_AUD?: string;
+  ATPROTO_DID?: string;
+  AUDIO_FEED_WEBHOOK_URL?: string;
+  AUDIO_FEED_WEBHOOK_SECRET?: string;
 }
 
 export interface BlogPost {
@@ -194,6 +197,20 @@ export interface SyndicationLog {
   status: string;
   detail: string | null;
   created_at: string;
+}
+
+export type WebmentionStatus = "pending" | "approved" | "rejected";
+
+export interface Webmention {
+  id: number;
+  source_url: string;
+  target_url: string;
+  post_slug: string;
+  status: WebmentionStatus;
+  author_name: string | null;
+  excerpt: string | null;
+  created_at: string;
+  verified_at: string | null;
 }
 
 export interface ArchiveBucket {

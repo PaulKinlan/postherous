@@ -4,11 +4,15 @@ import {
   authenticatePassword,
   buildClearSessionCookieHeader,
   buildSessionCookieHeader,
+  createCsrfToken,
   createSessionToken,
   getAuthenticatedSession,
   isAdminConfigured,
+  verifyCsrfToken,
+  type AdminSession,
 } from "./lib/auth.ts";
 import { sanitizeHtml } from "./lib/html-sanitizer.ts";
+import { prefersMarkdown, renderLlmsTxt, renderPostMarkdown } from "./lib/markdown.ts";
 import {
   formatDisplayDate,
   isHTML,
@@ -26,11 +30,14 @@ import {
   deleteDraftById,
   deletePost,
   deletePostsByAuthorEmail,
+  deleteWebmentionById,
   generateUniqueSlug,
   getAdjacentPosts,
   getAllFollowers,
   getAllImages,
   getAllPosts,
+  getAllWebmentions,
+  getApprovedWebmentionsByPostSlug,
   getArchiveBuckets,
   getBlogConfig,
   getDraftPostById,
@@ -51,6 +58,7 @@ import {
   searchPosts,
   updateConfigValue,
   updatePost,
+  updateWebmentionStatus,
   getActiveFollowers,
 } from "./db/queries.ts";
 import {
@@ -62,6 +70,7 @@ import {
   publishToActivityPub,
   type ActivityPubActivity,
 } from "./services/activitypub.ts";
+import { notifyAudioFeedWebhook } from "./services/audio-webhook.ts";
 import { publishToATProtocol } from "./services/bluesky.ts";
 import { handleInboundEmail } from "./services/email.ts";
 import { generateAtomFeed, generateJSONFeed, generateRSSFeed } from "./services/feeds.ts";
@@ -72,6 +81,7 @@ import {
   storeImageFromFile,
 } from "./services/images.ts";
 import { generateWebFingerResponse, isValidWebFingerResource } from "./services/webfinger.ts";
+import { processWebmention } from "./services/webmention.ts";
 import { handleWebSubSubscription, notifyWebSubSubscribers } from "./services/websub.ts";
 import {
   renderActorPage,
@@ -157,6 +167,7 @@ function syndicatePostInBackground(
     notifyWebSubSubscribers(env, post.slug, baseUrl),
     publishToActivityPub(env, post, baseUrl),
     publishToATProtocol(env, post, baseUrl),
+    notifyAudioFeedWebhook(env, post, baseUrl),
   ]);
   runInBackground(c, work);
 }
@@ -196,7 +207,10 @@ app.get("/", async (c) => {
 });
 
 app.get("/post/:slug", async (c) => {
-  const slug = c.req.param("slug");
+  const rawSlug = c.req.param("slug");
+  const isMarkdownExt = rawSlug.endsWith(".md") && rawSlug.length > 3;
+  const slug = isMarkdownExt ? rawSlug.slice(0, -3) : rawSlug;
+  const accept = c.req.header("accept") || "";
   const canonicalBase = resolveCanonicalBaseUrl(c.env, c.req.raw);
   const [post, config] = await Promise.all([
     getPostBySlug(c.env.DB, slug),
@@ -204,17 +218,35 @@ app.get("/post/:slug", async (c) => {
   ]);
 
   if (!post) {
+    if (isMarkdownExt || prefersMarkdown(accept)) {
+      return c.text("# Post Not Found\n", 404, {
+        "Content-Type": "text/markdown; charset=utf-8",
+        Vary: "Accept",
+      });
+    }
     return c.html(renderNotFoundPage(canonicalBase, config), 404);
   }
 
-  const [activityCounts, replies] = await Promise.all([
+  if (isMarkdownExt || (!prefersActivityPub(accept) && prefersMarkdown(accept))) {
+    const markdown = renderPostMarkdown(post, canonicalBase, config);
+    return c.text(markdown, 200, {
+      "Content-Type": "text/markdown; charset=utf-8",
+      Vary: "Accept",
+    });
+  }
+
+  const [activityCounts, replies, webmentions] = await Promise.all([
     getPostActivityCounts(c.env.DB, slug),
     getPostReplies(c.env.DB, slug),
+    getApprovedWebmentionsByPostSlug(c.env.DB, slug),
   ]);
 
-  if (prefersActivityPub(c.req.header("accept") || "")) {
+  if (prefersActivityPub(accept)) {
     const note = buildNoteObject(post, canonicalBase, activityCounts.replies);
-    return c.json(note, 200, { "Content-Type": "application/activity+json; charset=utf-8" });
+    return c.json(note, 200, {
+      "Content-Type": "application/activity+json; charset=utf-8",
+      Vary: "Accept",
+    });
   }
 
   const adjacent = await getAdjacentPosts(c.env.DB, post.published_at, post.id);
@@ -224,11 +256,17 @@ app.get("/post/:slug", async (c) => {
     config,
     activityCounts,
     replies,
+    webmentions,
     adjacent,
   });
 
   return c.html(html, 200, {
-    Link: `<${canonicalBase}/post/${encodeURIComponent(slug)}>; rel="alternate"; type="application/activity+json"`,
+    Vary: "Accept",
+    Link: [
+      `<${canonicalBase}/post/${encodeURIComponent(slug)}>; rel="alternate"; type="application/activity+json"`,
+      `<${canonicalBase}/post/${encodeURIComponent(slug)}.md>; rel="alternate"; type="text/markdown"`,
+      `<${canonicalBase}/webmention>; rel="webmention"`,
+    ].join(", "),
   });
 });
 
@@ -350,6 +388,58 @@ app.get("/feed.json", async (c) => {
     "Content-Type": "application/feed+json; charset=utf-8",
     "Cache-Control": "public, max-age=600",
   });
+});
+
+// ===== AGENT-READABLE DIRECTORY, ATPROTO DID & WEBMENTIONS =====
+
+app.get("/llms.txt", async (c) => {
+  const canonicalBase = resolveCanonicalBaseUrl(c.env, c.req.raw);
+  const [posts, config] = await Promise.all([
+    getRecentPosts(c.env.DB, 50),
+    getBlogConfig(c.env.DB),
+  ]);
+  return c.text(renderLlmsTxt(posts, canonicalBase, config), 200, {
+    "Content-Type": "text/plain; charset=utf-8",
+    "Cache-Control": "public, max-age=600",
+  });
+});
+
+const VALID_ATPROTO_DID_REGEX = /^did:[a-z0-9]+:[A-Za-z0-9._:%-]+$/;
+
+app.get("/.well-known/atproto-did", (c) => {
+  const did = (c.env.ATPROTO_DID || "").trim();
+  if (!did || did.length > 256 || !VALID_ATPROTO_DID_REGEX.test(did)) {
+    return c.text("Not found", 404);
+  }
+  return c.text(did, 200, {
+    "Content-Type": "text/plain; charset=utf-8",
+    "Cache-Control": "public, max-age=3600",
+  });
+});
+
+app.post("/webmention", async (c) => {
+  const contentType = (c.req.header("content-type") || "").toLowerCase();
+  if (contentType && !contentType.includes("application/x-www-form-urlencoded")) {
+    return c.json(
+      { error: "Unsupported Content-Type: expected application/x-www-form-urlencoded" },
+      415,
+    );
+  }
+
+  const rawBody = await c.req.text();
+  if (rawBody.length > 16_384) {
+    return c.json({ error: "Request body too large" }, 400);
+  }
+
+  const params = new URLSearchParams(rawBody);
+  const source = params.get("source") || "";
+  const target = params.get("target") || "";
+
+  const result = await processWebmention(c.env, c.req.raw, source, target);
+  if (result.ok) {
+    return c.json({ status: "accepted", message: result.message }, 202);
+  }
+  return c.json({ error: result.message }, 400);
 });
 
 // ===== R2 IMAGES =====
@@ -774,18 +864,29 @@ async function renderStudioResponse(c: any, defaultTab: AdminTab) {
   }
 
   const tabParam = (c.req.query("tab") || defaultTab) as AdminTab;
-  const validTabs: AdminTab[] = ["posts", "editor", "drafts", "images", "config", "federation"];
+  const validTabs: AdminTab[] = [
+    "posts",
+    "editor",
+    "drafts",
+    "webmentions",
+    "images",
+    "config",
+    "federation",
+  ];
   const activeTab: AdminTab = validTabs.includes(tabParam) ? tabParam : defaultTab;
   const editSlug = c.req.query("slug");
 
-  const [posts, drafts, images, followers, syndicationLogs, initialEditPost] = await Promise.all([
-    getAllPosts(c.env.DB, 100, 0),
-    getPendingDrafts(c.env.DB),
-    getAllImages(c.env.DB, 100, 0),
-    getAllFollowers(c.env.DB),
-    getRecentSyndicationLogs(c.env.DB, 50),
-    editSlug ? getPostBySlug(c.env.DB, editSlug) : Promise.resolve(null),
-  ]);
+  const [posts, drafts, webmentions, images, followers, syndicationLogs, initialEditPost, csrfToken] =
+    await Promise.all([
+      getAllPosts(c.env.DB, 100, 0),
+      getPendingDrafts(c.env.DB),
+      getAllWebmentions(c.env.DB, 100),
+      getAllImages(c.env.DB, 100, 0),
+      getAllFollowers(c.env.DB),
+      getRecentSyndicationLogs(c.env.DB, 50),
+      editSlug ? getPostBySlug(c.env.DB, editSlug) : Promise.resolve(null),
+      createCsrfToken(session, c.env),
+    ]);
 
   return c.html(
     renderAdminStudioPage({
@@ -793,11 +894,13 @@ async function renderStudioResponse(c: any, defaultTab: AdminTab) {
       activeTab: initialEditPost ? "editor" : activeTab,
       posts,
       drafts,
+      webmentions,
       images,
       followers,
       syndicationLogs,
       config,
       baseUrl: canonicalBase,
+      csrfToken,
       initialEditPost,
     }),
   );
@@ -845,6 +948,59 @@ async function requireRole(
     return { error: c.json({ error: "Forbidden" }, 403), session: null };
   }
   return { error: null, session };
+}
+
+async function verifyAdminCsrf(c: any, session: AdminSession): Promise<Response | null> {
+  const secFetchSite = (c.req.header("sec-fetch-site") || "").toLowerCase();
+  if (secFetchSite && secFetchSite !== "same-origin" && secFetchSite !== "none") {
+    return c.json({ error: "Forbidden (cross-site request blocked)" }, 403);
+  }
+
+  const allowedOrigins = new Set([
+    new URL(c.req.url).origin,
+    resolveCanonicalBaseUrl(c.env, c.req.raw),
+  ]);
+
+  const originHeader = c.req.header("origin");
+  if (originHeader) {
+    try {
+      if (!allowedOrigins.has(new URL(originHeader).origin)) {
+        return c.json({ error: "Forbidden (origin mismatch)" }, 403);
+      }
+    } catch {
+      return c.json({ error: "Forbidden (invalid origin)" }, 403);
+    }
+  } else {
+    const refererHeader = c.req.header("referer");
+    if (refererHeader) {
+      try {
+        if (!allowedOrigins.has(new URL(refererHeader).origin)) {
+          return c.json({ error: "Forbidden (referer mismatch)" }, 403);
+        }
+      } catch {
+        return c.json({ error: "Forbidden (invalid referer)" }, 403);
+      }
+    }
+  }
+
+  const csrfHeader = c.req.header("x-csrf-token") || "";
+  if (csrfHeader) {
+    const valid = await verifyCsrfToken(csrfHeader, session, c.env);
+    if (!valid) {
+      return c.json({ error: "Forbidden (invalid CSRF token)" }, 403);
+    }
+  } else {
+    const contentType = (c.req.header("content-type") || "").toLowerCase();
+    const isFormRequest =
+      contentType.includes("application/x-www-form-urlencoded") ||
+      contentType.includes("multipart/form-data") ||
+      contentType.includes("text/plain");
+    if (isFormRequest) {
+      return c.json({ error: "Forbidden (missing CSRF token)" }, 403);
+    }
+  }
+
+  return null;
 }
 
 app.post("/api/posts", async (c) => {
@@ -1124,13 +1280,64 @@ app.get("/api/admin/overview", async (c) => {
   const auth = await requireRole(c, ["admin"]);
   if (auth.error) return auth.error;
 
-  const [drafts, followers, syndicationLogs] = await Promise.all([
+  const [drafts, webmentions, followers, syndicationLogs] = await Promise.all([
     getPendingDrafts(c.env.DB),
+    getAllWebmentions(c.env.DB, 100),
     getAllFollowers(c.env.DB),
     getRecentSyndicationLogs(c.env.DB, 50),
   ]);
 
-  return c.json({ drafts, followers, syndicationLogs });
+  return c.json({ drafts, webmentions, followers, syndicationLogs });
+});
+
+app.get("/api/webmentions", async (c) => {
+  const auth = await requireRole(c, ["admin"]);
+  if (auth.error) return auth.error;
+
+  const webmentions = await getAllWebmentions(c.env.DB, 100);
+  return c.json({ webmentions });
+});
+
+app.post("/api/webmentions/:id/approve", async (c) => {
+  const auth = await requireRole(c, ["admin"]);
+  if (auth.error || !auth.session) return auth.error;
+  const csrfError = await verifyAdminCsrf(c, auth.session);
+  if (csrfError) return csrfError;
+
+  const id = Number.parseInt(c.req.param("id"), 10);
+  if (!Number.isFinite(id) || id <= 0) return c.json({ error: "Invalid webmention ID" }, 400);
+
+  const updated = await updateWebmentionStatus(c.env.DB, id, "approved");
+  if (!updated) return c.json({ error: "Webmention not found" }, 404);
+  return c.json({ success: true, status: "approved" });
+});
+
+app.post("/api/webmentions/:id/reject", async (c) => {
+  const auth = await requireRole(c, ["admin"]);
+  if (auth.error || !auth.session) return auth.error;
+  const csrfError = await verifyAdminCsrf(c, auth.session);
+  if (csrfError) return csrfError;
+
+  const id = Number.parseInt(c.req.param("id"), 10);
+  if (!Number.isFinite(id) || id <= 0) return c.json({ error: "Invalid webmention ID" }, 400);
+
+  const updated = await updateWebmentionStatus(c.env.DB, id, "rejected");
+  if (!updated) return c.json({ error: "Webmention not found" }, 404);
+  return c.json({ success: true, status: "rejected" });
+});
+
+app.delete("/api/webmentions/:id", async (c) => {
+  const auth = await requireRole(c, ["admin"]);
+  if (auth.error || !auth.session) return auth.error;
+  const csrfError = await verifyAdminCsrf(c, auth.session);
+  if (csrfError) return csrfError;
+
+  const id = Number.parseInt(c.req.param("id"), 10);
+  if (!Number.isFinite(id) || id <= 0) return c.json({ error: "Invalid webmention ID" }, 400);
+
+  const deleted = await deleteWebmentionById(c.env.DB, id);
+  if (!deleted) return c.json({ error: "Webmention not found" }, 404);
+  return c.json({ success: true });
 });
 
 // ===== HEALTH & 404 =====

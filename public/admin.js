@@ -225,6 +225,69 @@
     });
   }
 
+  // Webmentions moderation (with CSRF header)
+  const studioRoot = document.getElementById("admin-studio-root");
+  const csrfToken = studioRoot?.getAttribute("data-csrf-token") || "";
+  function csrfHeaders() {
+    return csrfToken ? { "X-CSRF-Token": csrfToken } : {};
+  }
+
+  for (const btn of document.querySelectorAll("[data-approve-webmention]")) {
+    btn.addEventListener("click", async () => {
+      const id = btn.getAttribute("data-approve-webmention");
+      if (!id) return;
+      const res = await fetch(`/api/webmentions/${encodeURIComponent(id)}/approve`, {
+        method: "POST",
+        headers: csrfHeaders(),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        announce(data.error || "Failed to approve webmention.", "error");
+        return;
+      }
+      announce("Webmention approved.", "success");
+      setTimeout(() => window.location.reload(), 400);
+    });
+  }
+
+  for (const btn of document.querySelectorAll("[data-reject-webmention]")) {
+    btn.addEventListener("click", async () => {
+      const id = btn.getAttribute("data-reject-webmention");
+      if (!id) return;
+      const res = await fetch(`/api/webmentions/${encodeURIComponent(id)}/reject`, {
+        method: "POST",
+        headers: csrfHeaders(),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        announce(data.error || "Failed to reject webmention.", "error");
+        return;
+      }
+      announce("Webmention rejected.", "success");
+      setTimeout(() => window.location.reload(), 400);
+    });
+  }
+
+  for (const btn of document.querySelectorAll("[data-delete-webmention]")) {
+    btn.addEventListener("click", () => {
+      const id = btn.getAttribute("data-delete-webmention");
+      if (!id) return;
+      askConfirm("Delete this webmention permanently?", async () => {
+        const res = await fetch(`/api/webmentions/${encodeURIComponent(id)}`, {
+          method: "DELETE",
+          headers: csrfHeaders(),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          announce(data.error || "Failed to delete webmention.", "error");
+          return;
+        }
+        announce("Webmention deleted.", "success");
+        setTimeout(() => window.location.reload(), 400);
+      });
+    });
+  }
+
   // Drag & drop R2 image upload
   const dropzone = document.getElementById("image-dropzone");
   const fileInput = document.getElementById("image-file-input");
